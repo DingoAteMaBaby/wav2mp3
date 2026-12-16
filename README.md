@@ -1,13 +1,10 @@
 # wav2mp3
 
 A GitHub Actions job that downloads WAV files, encodes them as 320 kbps MP3
-(LAME, constant bit rate), writes ID3 tags and uploads the results with rclone.
+(LAME, constant bit rate) and writes ID3 tags.
 
 It runs on a `repository_dispatch` event of type `convert`. The job list in the
-payload is encrypted with AES-256-GCM; see `convert.py` for its shape.
+payload and the files it produces are encrypted with AES-256-GCM; the results
+are kept for a day as the run's `out` artifact. See `convert.py`.
 
-Secrets:
-
-- `PAYLOAD_KEY` - base64 of the 32-byte key the payload is encrypted with
-- `RCLONE_CONF` - an rclone config holding the destination remote
-- `REMOTE` - where files go, e.g. `drive:Music` (default `drive:`)
+Secret: `PAYLOAD_KEY` - base64 of the 32-byte key.

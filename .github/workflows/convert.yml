@@ -16,12 +16,18 @@ jobs:
       - name: Tools
         run: |
           sudo apt-get update -qq > /dev/null
-          sudo apt-get install -y -qq ffmpeg rclone > /dev/null
+          sudo apt-get install -y -qq ffmpeg > /dev/null
           pip install -q cryptography mutagen
       - name: Convert
         env:
           PAYLOAD: ${{ github.event.client_payload.data }}
           PAYLOAD_KEY: ${{ secrets.PAYLOAD_KEY }}
-          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
-          REMOTE: ${{ secrets.REMOTE }}
         run: python convert.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out
+          path: out/
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: ignore

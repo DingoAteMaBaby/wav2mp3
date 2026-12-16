@@ -1,4 +1,4 @@
-"""Download WAV files, encode them as 320 kbps MP3, tag them and upload them.
+"""Download WAV files, encode them as 320 kbps MP3 and tag them.
 
 The job list arrives encrypted (AES-256-GCM, 12-byte nonce first, base64) in
 the dispatch payload; the key is a repository secret. Nothing from the list is
@@ -10,8 +10,11 @@ Job list (decrypted JSON):
                 "lyrics": "", "comment": "", "lang": "eng",
                 "extra": {"KEY": "value"}, "cover": "https://...jpg"}]}
 
-`frames` takes any ID3 text frame by its id. A file already at `path` is
-never overwritten: the new one becomes "name (2).mp3", "name (3).mp3"...
+`frames` takes any ID3 text frame by its id.
+
+The results go into ./out, encrypted with the same key: N.bin per file and
+index.bin, a list of {"file": "N.bin", "path": ...}. The workflow keeps that
+folder as a short-lived artifact for the receiving side to fetch.
 """
 import base64
 import json
@@ -72,60 +75,46 @@ def run(cmd):
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode:
         raise RuntimeError("%s exited %d" % (cmd[0], res.returncode))
-    return res.stdout
 
 
-TAKEN = {}                               # folder -> names already there
+def seal(aes, data):
+    nonce = os.urandom(12)
+    return nonce + aes.encrypt(nonce, data, None)
 
 
-def free_name(conf, folder, name):
-    if folder not in TAKEN:
-        try:
-            TAKEN[folder] = set(run(["rclone", "--config", conf, "lsf", "--files-only", folder]).splitlines())
-        except RuntimeError:
-            TAKEN[folder] = set()          # no folder yet
-    stem, dot, ext = name.rpartition(".")
-    if not dot:
-        stem, ext = name, ""
-    pick, n = name, 1
-    while pick in TAKEN[folder]:
-        n += 1
-        pick = "%s (%d)%s" % (stem, n, "." + ext if ext else "")
-    TAKEN[folder].add(pick)
-    return pick
-
-
-def one(item, work, conf, remote):
+def one(item, work):
     wav = os.path.join(work, "in.wav")
     mp3 = os.path.join(work, "out.mp3")
     fetch(item["url"], wav, b"RIFF")
     run(["ffmpeg", "-y", "-loglevel", "error", "-i", wav, "-vn",
          "-codec:a", "libmp3lame", "-b:a", "320k", mp3])
     tag(mp3, item, work)
-    base = remote if remote.endswith(":") else remote.rstrip("/") + "/"
-    folder, _, name = safe(item["path"]).rpartition("/")
-    folder = base + folder
-    run(["rclone", "--config", conf, "copyto", mp3, folder.rstrip("/") + "/" + free_name(conf, folder, name)])
+    return mp3
 
 
 def main():
     key = base64.b64decode(os.environ["PAYLOAD_KEY"])
     blob = base64.b64decode(os.environ["PAYLOAD"])
     items = json.loads(AESGCM(key).decrypt(blob[:12], blob[12:], None))["items"]
-    remote = os.environ.get("REMOTE") or "drive:"
+    aes = AESGCM(key)
     work = tempfile.mkdtemp()
-    conf = os.path.join(work, "rclone.conf")
-    with open(conf, "w") as fh:
-        fh.write(os.environ["RCLONE_CONF"])
-    done = 0
+    os.makedirs("out", exist_ok=True)
+    index, done = [], 0
     for n, item in enumerate(items, 1):
         try:
-            one(item, work, conf, remote)
+            mp3 = one(item, work)
+            with open(mp3, "rb") as fh:
+                data = fh.read()
+            with open(os.path.join("out", "%d.bin" % n), "wb") as fh:
+                fh.write(seal(aes, data))
+            index.append({"file": "%d.bin" % n, "path": safe(item["path"]), "id": item.get("id", "")})
             done += 1
             print("item %d/%d: done" % (n, len(items)))
         except Exception as exc:
             print("item %d/%d: failed (%s)" % (n, len(items), type(exc).__name__))
-    print("%d of %d uploaded" % (done, len(items)))
+    with open(os.path.join("out", "index.bin"), "wb") as fh:
+        fh.write(seal(aes, json.dumps(index).encode()))
+    print("%d of %d encoded" % (done, len(items)))
     sys.exit(0 if done == len(items) else 1)
 
 
