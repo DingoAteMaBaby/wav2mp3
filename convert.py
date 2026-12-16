@@ -6,9 +6,12 @@ ever printed: logs only show item numbers and outcomes.
 
 Job list (decrypted JSON):
     {"items": [{"url": "...wav", "path": "folder/name.mp3",
-                "tags": {"title": "", "artist": "", "album": "", "genre": "",
-                         "date": "", "lyrics": "", "comment": ""},
+                "frames": {"TIT2": "title", "TPE1": "artist", ...},
+                "lyrics": "", "comment": "", "lang": "eng",
                 "extra": {"KEY": "value"}, "cover": "https://...jpg"}]}
+
+`frames` takes any ID3 text frame by its id. A file already at `path` is
+never overwritten: the new one becomes "name (2).mp3", "name (3).mp3"...
 """
 import base64
 import json
@@ -20,10 +23,7 @@ import tempfile
 import urllib.request
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from mutagen.id3 import (APIC, COMM, ID3, TALB, TCON, TDRC, TIT2, TPE1,
-                         TXXX, USLT)
-
-FRAMES = {"title": TIT2, "artist": TPE1, "album": TALB, "genre": TCON, "date": TDRC}
+from mutagen.id3 import APIC, COMM, ID3, TXXX, USLT, Frames
 
 
 def fetch(url, path, magic):
@@ -44,15 +44,15 @@ def safe(path):
 
 
 def tag(mp3, item, work):
-    t = item.get("tags") or {}
     id3 = ID3()
-    for key, frame in FRAMES.items():
-        if t.get(key):
-            id3.add(frame(encoding=3, text=str(t[key])))
-    if t.get("lyrics"):
-        id3.add(USLT(encoding=3, lang="und", desc="", text=t["lyrics"]))
-    if t.get("comment"):
-        id3.add(COMM(encoding=3, lang="und", desc="", text=t["comment"]))
+    lang = (item.get("lang") or "und")[:3]
+    for fid, text in (item.get("frames") or {}).items():
+        if text and fid in Frames and fid.startswith("T") and fid != "TXXX":
+            id3.add(Frames[fid](encoding=3, text=str(text)))
+    if item.get("lyrics"):
+        id3.add(USLT(encoding=3, lang=lang, desc="", text=item["lyrics"]))
+    if item.get("comment"):
+        id3.add(COMM(encoding=3, lang=lang, desc="", text=item["comment"]))
     for k, v in (item.get("extra") or {}).items():
         id3.add(TXXX(encoding=3, desc=str(k), text=str(v)))
     if item.get("cover"):
@@ -62,7 +62,7 @@ def tag(mp3, item, work):
             with open(img, "rb") as fh:
                 data = fh.read()
             mime = "image/png" if data[:4] == b"\x89PNG" else "image/jpeg"
-            id3.add(APIC(encoding=3, mime=mime, type=3, desc="", data=data))
+            id3.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=data))
         except Exception:
             print("  cover skipped")
     id3.save(mp3, v2_version=3)
@@ -72,6 +72,27 @@ def run(cmd):
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode:
         raise RuntimeError("%s exited %d" % (cmd[0], res.returncode))
+    return res.stdout
+
+
+TAKEN = {}                               # folder -> names already there
+
+
+def free_name(conf, folder, name):
+    if folder not in TAKEN:
+        try:
+            TAKEN[folder] = set(run(["rclone", "--config", conf, "lsf", "--files-only", folder]).splitlines())
+        except RuntimeError:
+            TAKEN[folder] = set()          # no folder yet
+    stem, dot, ext = name.rpartition(".")
+    if not dot:
+        stem, ext = name, ""
+    pick, n = name, 1
+    while pick in TAKEN[folder]:
+        n += 1
+        pick = "%s (%d)%s" % (stem, n, "." + ext if ext else "")
+    TAKEN[folder].add(pick)
+    return pick
 
 
 def one(item, work, conf, remote):
@@ -81,10 +102,10 @@ def one(item, work, conf, remote):
     run(["ffmpeg", "-y", "-loglevel", "error", "-i", wav, "-vn",
          "-codec:a", "libmp3lame", "-b:a", "320k", mp3])
     tag(mp3, item, work)
-    dest = remote.rstrip("/") + "/" + safe(item["path"])
-    if remote.endswith(":"):
-        dest = remote + safe(item["path"])
-    run(["rclone", "--config", conf, "copyto", mp3, dest])
+    base = remote if remote.endswith(":") else remote.rstrip("/") + "/"
+    folder, _, name = safe(item["path"]).rpartition("/")
+    folder = base + folder
+    run(["rclone", "--config", conf, "copyto", mp3, folder.rstrip("/") + "/" + free_name(conf, folder, name)])
 
 
 def main():
