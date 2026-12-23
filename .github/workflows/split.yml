@@ -21,7 +21,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Tools
-        run: pip install -q cryptography mutagen numpy soundfile
+        run: |
+          pip install -q cryptography mutagen numpy soundfile imageio-ffmpeg
+          sudo ln -sf "$(python -c 'import imageio_ffmpeg as f; print(f.get_ffmpeg_exe())')" /usr/local/bin/ffmpeg
       - name: Test song
         if: github.event_name == 'push'
         run: |

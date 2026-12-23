@@ -225,14 +225,23 @@ def when(levels, loud):
     return [s for s in spans if s[1] - s[0] >= 2]
 
 
+class Failed(Exception):
+    pass
+
+
 def join():
     aes, start = keyed(), time.time()
     index = {"id": "", "path": "Untitled", "mode": "", "format": "mp3", "error": "", "tracks": [], "heard": {}}
     try:
-        info = json.loads(get(aes, "parts/job.bin")) if os.path.exists("parts/job.bin") else read_job()
+        cut_up = os.path.exists("parts/job.bin")
+        info = json.loads(get(aes, "parts/job.bin")) if cut_up else read_job()
         index.update(id=info.get("id") or "", path=safe(info["path"]), mode=info["mode"],
                      format="wav" if info.get("format") == "wav" else "mp3")
+        if not cut_up:
+            raise Failed("the song could not be fetched or opened")
         spans, length, loud = info["spans"], info["length"], info["loud"]
+        if not all(os.path.exists("piece/%d.bin" % n) for n in range(len(spans))):
+            raise Failed("a machine did not finish its part")
         zips = [zipfile.ZipFile(io.BytesIO(get(aes, "piece/%d.bin" % n))) for n in range(len(spans))]
         blobs = [{k: z.read(k) for k in z.namelist()} for z in zips]
         load = lambda data: sf.read(io.BytesIO(data), always_2d=True, dtype="float32")[0]
@@ -268,8 +277,8 @@ def join():
             index["tracks"] = list(pool.map(one, enumerate(tracks, 1)))
         print("joined after %d s" % (time.time() - start))
     except Exception as exc:
-        index["error"], index["tracks"] = type(exc).__name__, []
-        print("failed (%s)" % type(exc).__name__)
+        index["error"], index["tracks"] = str(exc) if isinstance(exc, Failed) else type(exc).__name__, []
+        print("failed (%s)" % index["error"])
     put(aes, "out/index.bin", json.dumps(index).encode())
     return 1 if index["error"] else 0
 
