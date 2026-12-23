@@ -8,3 +8,22 @@ payload and the files it produces are encrypted with AES-256-GCM; the results
 are kept for a day as the run's `out` artifact. See `convert.py`.
 
 Secret: `PAYLOAD_KEY` - base64 of the 32-byte key.
+
+## split
+
+A second job, `repository_dispatch` type `split`, separates one song into
+tracks: `instrumental`, `voices` or `instruments` (everything it can find, with
+the times each one plays). Payload and results are sealed the same way; results
+are kept for three days as the run's `stems` artifact. See `split.py`.
+
+The song is cut into up to 18 parts, one machine each. Models:
+
+- BS-Roformer SW: voices, drums, bass, guitar, piano, other. Fetched by
+  [audio-separator](https://github.com/nomadkaraoke/python-audio-separator).
+  Published without a licence, so it is not redistributed here.
+- [MVSep Mega 53](https://github.com/ZFTurbo/Music-Source-Separation-Training)
+  (MIT), for what the first one leaves together.
+
+Both are fetched from their authors' pages once and kept in the Actions cache.
+A push to the branch `split` runs the job on a generated test song and compares
+the tracks with the real ones (`test/bench.py`).

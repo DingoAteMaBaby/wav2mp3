@@ -1,0 +1,112 @@
+name: split
+
+on:
+  repository_dispatch:
+    types: [split]
+  push:                 # a test song goes through the same steps
+    branches: [split]
+
+permissions:
+  contents: read
+
+env:
+  PAYLOAD_KEY: ${{ secrets.PAYLOAD_KEY }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      parts: ${{ steps.cut.outputs.parts }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: pip install -q cryptography mutagen numpy soundfile
+      - name: Test song
+        if: github.event_name == 'push'
+        run: |
+          sudo apt-get update -qq > /dev/null
+          sudo apt-get install -y -qq ffmpeg fluidsynth fluid-soundfont-gm espeak-ng > /dev/null
+          pip install -q mido
+          python test/bench.py song
+      - name: Cut
+        id: cut
+        run: |
+          if [ -z "$PAYLOAD" ]; then export PAYLOAD="$SENT"; fi
+          python split.py plan
+        env:
+          SENT: ${{ github.event.client_payload.data }}
+      - uses: actions/upload-artifact@v4
+        with: {name: parts, path: parts/, retention-days: 1, compression-level: 0}
+
+  # Only when the cache is empty: fill it once, not on every machine at once.
+  tools:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: kept
+        with: {path: ~/kept, key: "kept-arm-${{ hashFiles('requirements-split.txt', 'models.py', 'tools.sh') }}", lookup-only: true}
+      - name: Fetch
+        if: steps.kept.outputs.cache-hit != 'true'
+        run: bash tools.sh
+
+  # ARM machines: all alike, and about three times faster here than the others.
+  part:
+    needs: [plan, tools]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        n: ${{ fromJSON(needs.plan.outputs.parts) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: parts, path: parts/}
+      # Tools and models: fetched from their authors' pages once, then from this cache.
+      - uses: actions/cache/restore@v4
+        id: kept
+        with: {path: ~/kept, key: "kept-arm-${{ hashFiles('requirements-split.txt', 'models.py', 'tools.sh') }}"}
+      - name: Tools
+        if: steps.kept.outputs.cache-hit != 'true'
+        run: bash tools.sh
+      # A machine hung once in testing: a part that takes 10 minutes is started again.
+      - name: Separate
+        env: {MODEL_DIR: /home/runner/kept/models}
+        run: |
+          export PATH=~/kept/venv/bin:$PATH
+          timeout 600 python split.py part ${{ matrix.n }} || timeout 900 python split.py part ${{ matrix.n }}
+      - uses: actions/upload-artifact@v4
+        with: {name: "piece-${{ matrix.n }}", path: piece/, retention-days: 1, compression-level: 0}
+
+  join:
+    needs: [plan, part]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with: {name: parts, path: parts/}
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with: {pattern: "piece-*", path: piece/, merge-multiple: true}
+      - name: Tools
+        run: |
+          pip install -q cryptography mutagen numpy soundfile imageio-ffmpeg
+          sudo ln -sf "$(python -c 'import imageio_ffmpeg as f; print(f.get_ffmpeg_exe())')" /usr/local/bin/ffmpeg
+      - name: Join
+        run: python split.py join
+        env:
+          PAYLOAD: ${{ github.event.client_payload.data }}
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name != 'push'
+        with: {name: stems, path: out/, retention-days: 3, compression-level: 0, if-no-files-found: ignore}
+      - name: Compare with the test song
+        if: github.event_name == 'push'
+        run: |
+          (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fluidsynth fluid-soundfont-gm espeak-ng) > /dev/null
+          pip install -q mido
+          python test/bench.py check
