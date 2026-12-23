@@ -10,11 +10,14 @@ Job list (decrypted JSON):
                 "lyrics": "", "comment": "", "lang": "eng",
                 "extra": {"KEY": "value"}, "cover": "https://...jpg"}]}
 
-`frames` takes any ID3 text frame by its id.
+`frames` takes any ID3 text frame by its id. With "clean": true the song is
+cleaned first (clean.py), and "format": "wav" then gives a 24-bit WAV back.
 
 The results go into ./out, encrypted with the same key: N.bin per file and
 index.bin, a list of {"file": "N.bin", "path": ...}. The workflow keeps that
-folder as a short-lived artifact for the receiving side to fetch.
+folder as a short-lived artifact for the receiving side to fetch. A cleaned
+song's entry also has "cleaned": true and its numbers; one that could not be
+cleaned is listed with "error" and no file.
 """
 import base64
 import json
@@ -27,6 +30,8 @@ import urllib.request
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from mutagen.id3 import APIC, COMM, ID3, TXXX, USLT, Frames
+
+from clean import clean
 
 
 def fetch(url, path, magic):
@@ -92,6 +97,18 @@ def one(item, work):
     return mp3
 
 
+def one_clean(item, work):
+    wav = os.path.join(work, "in.wav")
+    kind = "wav" if item.get("format") == "wav" else "mp3"
+    out = os.path.join(work, "clean." + kind)
+    fetch(item["url"], wav, b"RIFF")
+    numbers = clean(wav, out)
+    if kind == "mp3":
+        # the length changed with the silence gone
+        tag(out, {**item, "frames": {**(item.get("frames") or {}), "TLEN": str(round(numbers["seconds"] * 1000))}}, work)
+    return out, {"clean": True, "cleaned": True, "format": kind, "numbers": numbers}
+
+
 def main():
     key = base64.b64decode(os.environ["PAYLOAD_KEY"])
     blob = base64.b64decode(os.environ["PAYLOAD"])
@@ -102,16 +119,19 @@ def main():
     index, done = [], 0
     for n, item in enumerate(items, 1):
         try:
-            mp3 = one(item, work)
-            with open(mp3, "rb") as fh:
+            made, more = one_clean(item, work) if item.get("clean") else (one(item, work), {})
+            with open(made, "rb") as fh:
                 data = fh.read()
             with open(os.path.join("out", "%d.bin" % n), "wb") as fh:
                 fh.write(seal(aes, data))
-            index.append({"file": "%d.bin" % n, "path": safe(item["path"]), "id": item.get("id", "")})
+            index.append({"file": "%d.bin" % n, "path": safe(item["path"]), "id": item.get("id", ""), **more})
             done += 1
             print("item %d/%d: done" % (n, len(items)))
         except Exception as exc:
             print("item %d/%d: failed (%s)" % (n, len(items), type(exc).__name__))
+            if item.get("clean"):
+                index.append({"file": "", "path": safe(str(item.get("path") or "")), "id": item.get("id", ""),
+                              "clean": True, "error": type(exc).__name__})
     with open(os.path.join("out", "index.bin"), "wb") as fh:
         fh.write(seal(aes, json.dumps(index).encode()))
     print("%d of %d encoded" % (done, len(items)))

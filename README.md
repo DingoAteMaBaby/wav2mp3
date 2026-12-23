@@ -9,6 +9,12 @@ are kept for a day as the run's `out` artifact. See `convert.py`.
 
 Secret: `PAYLOAD_KEY` - base64 of the 32-byte key.
 
+An item with `"clean": true` goes through `clean.py` first (ffmpeg only): silence
+off both ends, inaudible rumble and any constant offset out, and one volume change
+for the whole song to reach -14 LUFS with a true peak of -1 dBTP at most, never
+compressed. With `"format": "wav"` it comes back as a 24-bit WAV.
+`python test/clean_check.py <ffmpeg>` tries it on made-up sounds.
+
 ## split
 
 A second job, `repository_dispatch` type `split`, separates one song into
