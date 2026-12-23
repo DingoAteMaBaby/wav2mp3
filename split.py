@@ -167,7 +167,7 @@ def part(n):
     lo, _hi = around(a, b, info["length"])
     levels = {k: [round(level(v[at:at + SR]), 6) for at in range(a - lo, b - lo, SR)] for k, v in stems.items()}
     names = [k for k in stems if k not in NAMES]
-    mono = np.array([stems[k][a - lo:b - lo].mean(1) for k in names], np.float32).reshape(len(names), -1)
+    mono = np.array([stems[k][a - lo:b - lo].mean(1) for k in names], np.float32).reshape(len(names), b - a)
     alike = {"names": names, "sums": (mono @ mono.T).round(4).tolist()}
     # what nobody would hear is left out: the tracks have to travel
     stems = {k: v for k, v in stems.items() if k in NAMES or max(levels[k]) > info["loud"] * 10 ** ((HEARD - 12) / 20)}
