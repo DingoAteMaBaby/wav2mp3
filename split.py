@@ -157,7 +157,8 @@ def part(n):
     everything = info["mode"] == "instruments"
     stems = Model("six").window(y, list(NAMES) if everything else ["vocals"])
     voices = [stems["vocals"]]
-    for which in VOICES:
+    # With the instruments to do as well, the slowest of them is left out: five minutes a song at most.
+    for which in [v for v in VOICES if v != "xe" or not everything]:
         voices.append(Model(which).window(y, ["vocals"])["vocals"])
         print("%s done after %d s" % (which, time.time() - start))
     stems["vocals"] = together(voices)
