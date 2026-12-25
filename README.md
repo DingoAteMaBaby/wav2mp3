@@ -30,6 +30,15 @@ The song is cut into up to 18 parts, one machine each. Models:
 - [MVSep Mega 53](https://github.com/ZFTurbo/Music-Source-Separation-Training)
   (MIT), for what the first one leaves together.
 
-Both are fetched from their authors' pages once and kept in the Actions cache.
+- For the voices, next to the first one: [BS-Roformer Leap and Leap Xe](https://huggingface.co/pcunwa/BS-Roformer-Leap)
+  (no licence given) and [Mel-Band Roformer Deux](https://huggingface.co/becruily/mel-band-roformer-deux)
+  (CC BY-NC). The four answers are merged; the music without them held a third
+  less voice than with the first one alone (`test/voices.py`, real singing).
+
+All are fetched from their authors' pages once and kept in the Actions cache;
+none is redistributed here. What the last model hears is sorted by family and
+only what stands out gets a track (`test/ghosts.py` counts the wrong names);
+the rest stays in one track, so that the tracks add up to the song.
+WAV tracks travel as FLAC.
 A push to the branch `split` runs the job on a generated test song and compares
 the tracks with the real ones (`test/bench.py`).

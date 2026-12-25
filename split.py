@@ -13,12 +13,13 @@ everything passed from one step to the next is sealed the same way:
     {"id", "path", "mode", "format", "error", "tracks": [{"file", "name"}], "heard": {...}}
 Nothing about the song is printed: logs only show steps and seconds.
 
-BS-Roformer SW gives the six main tracks; it had the cleanest voices of the
-models compared. The instrumental is the song minus its voices, so nothing of
-the music is lost. For "instruments", MVSep Mega 53 then takes apart what is
-left ("other"), which works much better than giving it the song. It does so
-twice: with a little of the drums it tells winds and brass apart (and gives the
-pieces of the drum kit), without them it hears strings it misses otherwise.
+BS-Roformer SW gives the six main tracks, and three more models look for the
+voices with it: each leaves other traces of the voice behind. The instrumental
+is the song minus its voices, so nothing of the music is lost. For "instruments", MVSep Mega 53 then takes apart what is
+left ("other"), which works much better than giving it the song; a little of the
+drums with it helps it tell winds and brass apart, and gives the pieces of the
+drum kit. It hears far more instruments than there are, so `choose` keeps the
+ones that stand out, a family at a time, and the rest stays together.
 """
 import base64
 import io
@@ -58,8 +59,9 @@ SR = 44100
 PART, MAX_PARTS = 10, 18       # least seconds of song per machine; machines per song (GitHub allows 20)
 EDGE, FADE = 1.5, 1            # seconds of song around a part; of cross-fade between two
 HEARD = -28                    # dB under the song's level: quieter than this is not there
+CLEAR = -16                    # the same for an instrument to get a track of its own
 QUIET = .3                     # how much of the drums the second model gets
-SAME = .7                      # two tracks this alike are one instrument heard twice
+SAME = .5                      # two tracks this alike are one instrument heard twice
 KIT = tuple(FAMILIES["Drums"][1])
 
 
@@ -151,18 +153,22 @@ def part(n):
     start, aes = time.time(), keyed()
     info = json.loads(get(aes, "parts/job.bin"))
     y, _ = sf.read(io.BytesIO(get(aes, "parts/%d.bin" % n)), always_2d=True, dtype="float32")
-    from models import FAST, Model
+    from models import FAST, VOICES, Model, together
     everything = info["mode"] == "instruments"
     stems = Model("six").window(y, list(NAMES) if everything else ["vocals"])
-    print("first model done after %d s%s" % (time.time() - start, "" if FAST else " (slower processor)"))
+    voices = [stems["vocals"]]
+    for which in VOICES:
+        voices.append(Model(which).window(y, ["vocals"])["vocals"])
+        print("%s done after %d s" % (which, time.time() - start))
+    stems["vocals"] = together(voices)
+    if everything:                                # what is left once the better voice and the four others are out
+        stems["other"] = y - sum(v for k, v in stems.items() if k != "other")
+    print("voices done after %d s%s" % (time.time() - start, "" if FAST else " (slower processor)"))
     if everything:
         many = Model("many")
         for s, v in many.window(stems["other"] + QUIET * stems["drums"], MANY).items():
-            stems["b " + s] = v / QUIET if s in KIT else v
+            stems[s] = v / QUIET if s in KIT else v
         print("second model done after %d s" % (time.time() - start))
-        for s, v in many.window(stems["other"], [s for s in MANY if s not in KIT]).items():
-            stems["a " + s] = v
-        print("again after %d s" % (time.time() - start))
     a, b = info["spans"][n]
     lo, _hi = around(a, b, info["length"])
     levels = {k: [round(level(v[at:at + SR]), 6) for at in range(a - lo, b - lo, SR)] for k, v in stems.items()}
@@ -182,34 +188,46 @@ def part(n):
 
 
 def choose(levels, loud, names, sums):
-    """[(shown name, track)] of the second model's tracks worth keeping.
+    """[(shown name, tracks to add up)] of what is worth a track of its own.
 
     `levels` is {track: one level per second of the song}; `sums` the products
-    of every two tracks of `names`. The model often hears one instrument as
-    several: from the loudest down, a track that is nearly the same sound as one
-    already kept is left out. A precise name (flute) goes before its family
-    (winds) when they are about as loud, and the first pass before the second."""
+    of every two tracks of `names`. Strings, winds, brass and percussion get one
+    track each: their members bleed into one another, and a sax heard as sax,
+    clarinet and oboe is one sax. From the loudest down, what is nearly the same
+    sound as a track already kept is left out. On 20 arrangements with known
+    instruments (test/ghosts.py) this named 4 that were not there, against
+    65 for one track per instrument heard."""
     sums = np.asarray(sums, np.float64)
-    size = np.sqrt(np.maximum(np.diag(sums), 1e-12))
-    alike = sums / size[:, None] / size[None]
+    at = {k: i for i, k in enumerate(names)}
 
-    def best(k):
-        v = sorted(levels[k], reverse=True)[:5]
+    def shared(a, b):
+        return float(sums[np.ix_([at[k] for k in a], [at[k] for k in b])].sum())
+
+    def best(ks):
+        v = sorted((math.sqrt(sum(x * x for x in now)) for now in zip(*(levels[k] for k in ks))), reverse=True)[:5]
         return 20 * math.log10(max(sum(v) / max(len(v), 1), 1e-9) / loud)
-    shown = {top: family for family, (top, _) in FAMILIES.items() if top}
-    for family, (_, some) in FAMILIES.items():
-        shown.update({s: ("Drums - " if family == "Drums" else "") + name for s, name in some.items()})
-    tops = {top for top, _ in FAMILIES.values()}
-    here = [k for k in names if best(k) >= HEARD]
-    out = [(shown[k[2:]], k) for k in here if k[2:] in KIT]
+    some = []
+    for family, (top, members) in FAMILIES.items():
+        if family == "Drums":
+            continue
+        if not top:
+            some += [(name, [k]) for k, name in members.items()]
+            continue
+        each = list(members)
+        most = max(each, key=lambda k: shared([k], [k]))
+        one = shared([most], [most]) >= .6 * sum(shared([k], [k]) for k in each)
+        # Strings are fullest as the sum of their members, the others as the family's own track.
+        if top != "strings" and shared([top], [top]) >= .4 * shared(each, each):
+            each = [top]
+        elif top != "strings" and one:
+            each = [most]
+        some.append((family + (" (mostly %s)" % members[most].lower() if one else ""), each))
+    out = [("Drums - " + name, [k]) for k, name in FAMILIES["Drums"][1].items() if best([k]) >= HEARD]
     kept = []
-    for one in "ba":
-        some = [k for k in here if k[0] == one and k[2:] not in KIT]
-        for k in sorted(some, key=lambda k: 20 * math.log10(size[names.index(k)]) + 3 * (k[2:] not in tops), reverse=True):
-            i = names.index(k)
-            if all(alike[i][j] < SAME and names[j][2:] != k[2:] for j in kept):
-                kept.append(i)
-                out.append((shown[k[2:]], k))
+    for name, ks in sorted((x for x in some if best(x[1]) >= CLEAR), key=lambda x: -shared(x[1], x[1])):
+        if all(shared(ks, k) < SAME * math.sqrt(shared(ks, ks) * shared(k, k)) for k in kept):
+            kept.append(ks)
+            out.append((name, ks))
     return out
 
 
@@ -246,26 +264,36 @@ def join():
         blobs = [{k: z.read(k) for k in z.namelist()} for z in zips]
         load = lambda data: sf.read(io.BytesIO(data), always_2d=True, dtype="float32")[0]
         none = lambda n: np.zeros((around(*spans[n], length)[1] - around(*spans[n], length)[0], 2), np.float32)
-        whole = lambda k: glue([load(b[k]) if k in b else none(n) for n, b in enumerate(blobs)], spans, length)
+        whole = lambda k: (glue([load(get(aes, "parts/%d.bin" % n)) for n in range(len(spans))], spans, length) if k == "song" else
+                           glue([load(b[k]) if k in b else none(n) for n, b in enumerate(blobs)], spans, length))
         if info["mode"] == "instruments":
             each = [json.loads(b["levels.json"]) for b in blobs]
             levels = {k: [x for e in each for x in e[k]] for k in each[0]}
             like = [json.loads(b["alike.json"]) for b in blobs]
             found = choose(levels, loud, like[0]["names"], sum(np.array(x["sums"]) for x in like))
-            tracks = [(NAMES[k], k) for k in NAMES] + found
+            apart = [k for _name, ks in found for k in ks if k not in KIT]
+            # Added up, the tracks (but for the pieces of the drums) are the song again.
+            tracks = [(NAMES[k], [k], []) for k in NAMES if k != "other"] + [(name, ks, []) for name, ks in found]
+            tracks.append(("Everything else" if apart else NAMES["other"], ["other"], apart))
+            level_of = lambda ks: [math.sqrt(sum(x * x for x in now)) for now in zip(*(levels[k] for k in ks))]
             index["heard"] = {"In this song": sorted(
-                ({"name": name, "score": round(sum(x * x for x in levels[k]) / loud ** 2, 3), "spans": when(levels[k], loud)}
-                 for name, k in found if when(levels[k], loud)), key=lambda x: -x["score"])}
+                ({"name": name, "score": round(sum(x * x for k in ks for x in levels[k]) / loud ** 2, 3), "spans": when(level_of(ks), loud)}
+                 for name, ks in found if when(level_of(ks), loud)), key=lambda x: -x["score"])}
         elif info["mode"] == "voices":
-            tracks = [("Voices", "vocals")]
+            tracks = [("Voices", ["vocals"], [])]
         else:
-            tracks = [("Instrumental", None)]
+            tracks = [("Instrumental", ["song"], ["vocals"])]
         work = tempfile.mkdtemp()
 
         def one(job):
-            n, (name, k) = job
-            y = whole(k) if k else glue([load(get(aes, "parts/%d.bin" % i)) for i in range(len(spans))], spans, length) - whole("vocals")
-            path = os.path.join(work, "%d.wav" % n)
+            n, (name, plus, less) = job
+            y = sum(whole(k) for k in plus)
+            for k in less:
+                y = y - whole(k)
+            if level(y) < 1e-4:                  # nothing in it
+                return None
+            # A WAV travels as FLAC, about half the size; the PC makes it a WAV again.
+            path = os.path.join(work, "%d.%s" % (n, "wav" if index["format"] == "mp3" else "flac"))
             sf.write(path, np.clip(y, -1, 1), SR, subtype="PCM_16")
             if index["format"] == "mp3":
                 run(["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-vn", "-codec:a", "libmp3lame", "-b:a", "320k", path + ".mp3"])
@@ -274,7 +302,7 @@ def join():
                 put(aes, "out/%d.bin" % n, fh.read())
             return {"file": "%d.bin" % n, "name": name}
         with ThreadPoolExecutor(4) as pool:
-            index["tracks"] = list(pool.map(one, enumerate(tracks, 1)))
+            index["tracks"] = [t for t in pool.map(one, enumerate(tracks, 1)) if t]
         print("joined after %d s" % (time.time() - start))
     except Exception as exc:
         index["error"], index["tracks"] = str(exc) if isinstance(exc, Failed) else type(exc).__name__, []

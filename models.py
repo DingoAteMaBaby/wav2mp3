@@ -1,9 +1,11 @@
-"""The two separation models, run window by window.
+"""The separation models, run window by window.
 
 - six: BS-Roformer SW, the cleanest for voices, drums, bass, guitar and piano.
 - many: MVSep Mega 53 (ZFTurbo, MIT), 53 instruments with overlapping meanings.
+- leap, xe, deux: three more for voices (pcunwa's Leap and Leap Xe, becruily's Deux).
+  Each model leaves other traces of the voice behind; their mean leaves fewer.
 
-Both are BS-Roformers: one large body, then one small head per instrument.
+All but Deux are BS-Roformers: one large body, then one small head per instrument.
 Only the heads that are asked for are run.
 """
 import os
@@ -31,6 +33,16 @@ MANY = ("https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/do
         "mvsep_mega_model_bs_roformer_53_stems")
 
 
+HF = "https://huggingface.co/"
+VOICES = {"leap": (HF + "pcunwa/BS-Roformer-Leap/resolve/main/bs_roformer_leap_voc.ckpt",
+                   HF + "pcunwa/BS-Roformer-Leap/resolve/main/bs_leap_voc_conf.yaml"),
+          "xe": (HF + "pcunwa/BS-Roformer-Leap/resolve/main/Xe/bs_leap_xe_voc.ckpt",
+                 HF + "pcunwa/BS-Roformer-Leap/resolve/main/Xe/leap_xe_config_voc.yaml"),
+          "deux": (HF + "becruily/mel-band-roformer-deux/resolve/main/becruily_deux.ckpt",
+                   HF + "becruily/mel-band-roformer-deux/resolve/main/config_deux_becruily.yaml")}
+FILES = {"many": (MANY + "_v1.ckpt", MANY + ".yaml"), **VOICES}
+
+
 def _file(url, name):
     path = os.path.join(HERE, name)
     if not os.path.exists(path):
@@ -53,6 +65,8 @@ class _Yaml:
 
 
 class Model:
+    whole = False
+
     def __init__(self, which):
         if which == "six":
             import logging
@@ -64,13 +78,18 @@ class Model:
             self.names = [s.lower() for s in sep.model_instance.model_data_cfgdict.training.instruments]
         else:
             import inspect
-            from audio_separator.separator.uvr_lib_v5.roformer.bs_roformer import BSRoformer
-            cfg = _Yaml.load(_file(MANY + ".yaml", "many.yaml"))
-            known = inspect.signature(BSRoformer.__init__).parameters
-            self.net = BSRoformer(**{k: v for k, v in cfg["model"].items() if k in known})
-            state = torch.load(_file(MANY + "_v1.ckpt", "many.ckpt"), map_location="cpu", weights_only=True)
+            if which == "deux":
+                from audio_separator.separator.uvr_lib_v5.roformer.mel_band_roformer import MelBandRoformer as Net
+            else:
+                from audio_separator.separator.uvr_lib_v5.roformer.bs_roformer import BSRoformer as Net
+            weights, settings = FILES[which]
+            cfg = _Yaml.load(_file(settings, which + ".yaml"))
+            known = inspect.signature(Net.__init__).parameters
+            self.net = Net(**{k: v for k, v in cfg["model"].items() if k in known})
+            state = torch.load(_file(weights, which + ".ckpt"), map_location="cpu", weights_only=True)
             self.net.load_state_dict(state.get("state_dict", state.get("state", state)))
-            self.names = cfg["training"]["instruments"]
+            self.names = ["vocals"] if which in VOICES else cfg["training"]["instruments"]
+            self.whole = which == "deux"
         self.net.eval().float()
 
     def window(self, y, stems):
@@ -80,6 +99,10 @@ class Model:
         from einops import rearrange
         net, n = self.net, len(y)
         x = torch.from_numpy(np.asarray(y.T, np.float32))
+        if self.whole:                          # Deux: its own forward; the first of its two is the voice
+            with torch.inference_mode(), torch.autocast("cpu", dtype=torch.bfloat16, enabled=FAST):
+                out = net(x[None])[0][0].float().numpy().T
+            return {"vocals": np.pad(out, ((0, max(0, n - len(out))), (0, 0)))[:n]}
         win = torch.hann_window(net.stft_kwargs["win_length"])
         with torch.inference_mode(), torch.autocast("cpu", dtype=torch.bfloat16, enabled=FAST):
             spec = torch.stft(x, **net.stft_kwargs, window=win, return_complex=True)          # (s, f, t)
@@ -97,3 +120,14 @@ class Model:
                 mask = torch.view_as_complex(rearrange(mask, "1 t (f s c) -> s f t c", c=2, s=2).contiguous())
                 out[s] = torch.istft(spec * mask, **net.stft_kwargs, window=win, length=n).numpy().T
         return out
+
+
+def together(voices):
+    """One voice out of several models' answers: at each moment and pitch their
+    mean, the one that hears more voice counting more. On 79 clips of real
+    singing (test/voices.py) the music without it held a third less voice than
+    with the best single model used before."""
+    win = torch.hann_window(2048)
+    S = torch.stack([torch.stft(torch.from_numpy(np.asarray(v.T, np.float32)), 2048, 512, window=win, return_complex=True) for v in voices])
+    w = S.abs() ** 2 + 1e-9
+    return torch.istft((S * w).sum(0) / w.sum(0), 2048, 512, window=win, length=len(voices[0])).numpy().T
